@@ -48,6 +48,7 @@ import {
   EastmoneyAdapter,
   AliyunAdapter,
   SspaiAdapter,
+  ToutiaoAdapter,
 } from '@wechatsync/core'
 
 // 私有适配器 - private/ 目录通过 git submodule 管理
@@ -105,6 +106,8 @@ const ADAPTER_CLASSES: AdapterConstructor[] = [
   AliyunAdapter,
   SspaiAdapter,
   ...getPrivateAdapters(),
+  // 自定义修复版头条适配器放在最后，覆盖私有适配器中的同名实现
+  ToutiaoAdapter,
 ]
 
 // 适配器注册条目 (类型安全)

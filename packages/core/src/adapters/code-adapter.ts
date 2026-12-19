@@ -46,6 +46,8 @@ export interface ImageProcessOptions {
   skipPatterns?: string[]
   /** 进度回调 */
   onProgress?: (current: number, total: number) => void
+  /** 图片上传失败时是否中断发布（默认 false：保留原图并继续） */
+  throwOnError?: boolean
 }
 
 /**
@@ -308,6 +310,8 @@ export abstract class CodeAdapter implements PlatformAdapter {
         logger.debug(`Image uploaded: ${uploadResult.url}`)
       } catch (error) {
         logger.error(`Failed to upload image: ${src}`, error)
+        // 严格模式下直接中断，避免把 data URI / 原始地址带进发布请求后才报笼统错误
+        if (options?.throwOnError) throw error
         // 继续处理其他图片
       }
 
