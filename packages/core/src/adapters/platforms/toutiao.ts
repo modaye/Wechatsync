@@ -19,6 +19,18 @@ const TOUTIAO_UPLOAD_URL =
   'https://mp.toutiao.com/spice/image?upload_source=20020002&aid=1231&device_platform=web'
 
 /**
+ * 头条接口枚举（与网页端发布表单一致）：
+ * - 封面类型 LK：NONE=1, SINGLE=2, MULTI=3
+ * - 广告类型 T$：TOUTIAO=3（投放广告赚收益）, THIRD=4（自营广告）, NONE=2（不投放）
+ * - 作品声明 En.PO：self_idea=5（个人观点，仅供参考）
+ */
+const COVER_TYPE_SINGLE = 2
+const COVER_TYPE_NONE = 1
+const ARTICLE_AD_TYPE_TOUTIAO = 3
+const INFO_SOURCE_SELF_IDEA = 5
+const MEDIA_INFO_URL = 'https://mp.toutiao.com/mp/agw/media/get_media_info'
+
+/**
  * 判断是否为"已存在标签页无法注入脚本"一类错误。
  * Chrome 在扩展重载/浏览器重启恢复的旧标签页上会拒绝 scripting.executeScript
  * （报 manifest 未申请 host 权限），此时需换用新建的标签页。
@@ -121,7 +133,7 @@ export class ToutiaoAdapter extends CodeAdapter {
     try {
       const res = await this.get<{
         data?: { user?: { id: number; screen_name: string; https_avatar_url: string } }
-      }>('https://mp.toutiao.com/mp/agw/media/get_media_info')
+      }>(MEDIA_INFO_URL)
       logger.debug('checkAuth response:', res)
       const user = res.data?.user
       if (user?.id) {
@@ -147,7 +159,27 @@ export class ToutiaoAdapter extends CodeAdapter {
       content = content.replace(/<figure[^>]*>\s*<\/figure>/gi, '')
       content = content.replace(/\n{3,}/g, '\n\n')
 
-      content = await this.processImages(content, (src) => this.uploadImageByUrl(src), {
+      // 封面与正文图片可能在 CLI 层指向同一张图（同一个 data URI），按源地址缓存避免重复上传
+      const uploadedImages = new Map<string, Promise<ImageUploadResult>>()
+      const uploadImage = (src: string): Promise<ImageUploadResult> => {
+        const pending = uploadedImages.get(src)
+        if (pending) return pending
+        const request = this.uploadImageByUrl(src)
+        uploadedImages.set(src, request)
+        return request
+      }
+
+      const coverInBody = Boolean(article.cover && content.includes(article.cover))
+      let coverUpload: ImageUploadResult | undefined
+      if (article.cover) {
+        try {
+          coverUpload = await uploadImage(article.cover)
+        } catch (error) {
+          throw new Error(`封面图上传失败: ${(error as Error).message}`)
+        }
+      }
+
+      content = await this.processImages(content, uploadImage, {
         skipPatterns: ['pstatp.com', 'toutiao.com', 'byteimg.com'],
         onProgress: options?.onImageProgress,
         throwOnError: true,
@@ -158,7 +190,10 @@ export class ToutiaoAdapter extends CodeAdapter {
         '<div class="pgc-img"><img $1><p class="pgc-img-caption"></p></div>'
       )
 
-      const pgcFeedCovers = '[]'
+      const draftFormData = {
+        coverType: coverUpload ? COVER_TYPE_SINGLE : COVER_TYPE_NONE,
+      }
+      const pgcFeedCovers = coverUpload ? JSON.stringify([this.buildFeedCover(coverUpload, coverInBody)]) : '[]'
       const contentWordCount = content
         .replace(/<[^>]+>/g, '')
         .replace(/&nbsp;/gi, ' ')
@@ -177,8 +212,15 @@ export class ToutiaoAdapter extends CodeAdapter {
           device_platform: 'mp',
           is_message: 0,
         },
+        info_source: {
+          source_type: INFO_SOURCE_SELF_IDEA,
+          source_author_uid: '',
+          time_format: '',
+          position: {},
+        },
       })
       const titleId = `${Date.now()}_${Math.random().toString().slice(2, 18)}`
+      const debutAuthor = await this.getDebutAuthor()
 
       const formData = new URLSearchParams()
       formData.append('pgc_id', '0')
@@ -197,9 +239,9 @@ export class ToutiaoAdapter extends CodeAdapter {
       formData.append('timer_status', '0')
       formData.append('timer_time', '')
       formData.append('educluecard', '')
-      formData.append('draft_form_data', JSON.stringify({ coverType: 3 }))
+      formData.append('draft_form_data', JSON.stringify(draftFormData))
       formData.append('pgc_feed_covers', pgcFeedCovers)
-      formData.append('article_ad_type', '0')
+      formData.append('article_ad_type', String(ARTICLE_AD_TYPE_TOUTIAO))
       formData.append('is_fans_article', '0')
       formData.append('govern_forward', '0')
       formData.append('praise', '0')
@@ -207,7 +249,15 @@ export class ToutiaoAdapter extends CodeAdapter {
       formData.append('tree_plan_article', '0')
       formData.append('activity_tag', '0')
       formData.append('trends_writing_tag', '0')
-      formData.append('claim_exclusive', '0')
+      // 头条首发（勾选“头条首发”会自动开启原创声明）
+      formData.append('claim_exclusive', '1')
+      formData.append('claim_origin', '1')
+      formData.append('origin_debut_check_pgc_normal', '1')
+      formData.append('pgc_debut', '1')
+      formData.append('exclusive', '1')
+      formData.append('debut_mp', '')
+      formData.append('debut_url', '')
+      formData.append('debut_author', debutAuthor)
 
       const res = await this.publishViaContentScript(
         'https://mp.toutiao.com/mp/agw/article/publish?source=mp&type=article&aid=1231',
@@ -229,6 +279,56 @@ export class ToutiaoAdapter extends CodeAdapter {
     })
       .catch((error: Error) => this.createResult(false, { error: error.message }))
       .finally(() => this.closeInjectableTab())
+  }
+
+  /**
+   * 按头条发布页 cover hook 的 snake_case 结构生成 pgc_feed_covers 条目。
+   */
+  private buildFeedCover(upload: ImageUploadResult, fromContent: boolean): Record<string, unknown> {
+    const uri = String(upload.attrs?.web_uri || '')
+    const width = Number(upload.attrs?.img_width || 0)
+    const height = Number(upload.attrs?.img_height || 0)
+    return {
+      id: `${Date.now()}${Math.floor(Math.random() * 100000)}`,
+      url: upload.url,
+      uri,
+      origin_uri: uri,
+      thumb_url: upload.url,
+      width,
+      height,
+      thumb_width: width,
+      thumb_height: height,
+      ic: false,
+      ic_uri: '',
+      extra: {
+        from_content: fromContent ? '1' : '0',
+        from_content_uri: fromContent ? uri : '',
+      },
+    }
+  }
+
+  /**
+   * 头条首发声明需要作者展示名；读取失败时回退为空字符串，不阻塞草稿创建。
+   */
+  private async getDebutAuthor(): Promise<string> {
+    try {
+      const res = await this.get<{
+        data?: {
+          user?: { screen_name?: string; name?: string }
+          media?: { display_name?: string; name?: string }
+        }
+      }>(MEDIA_INFO_URL)
+      return (
+        res.data?.media?.display_name ||
+        res.data?.media?.name ||
+        res.data?.user?.screen_name ||
+        res.data?.user?.name ||
+        ''
+      )
+    } catch (error) {
+      logger.debug('Failed to read Toutiao author name:', error)
+      return ''
+    }
   }
 
   /**
