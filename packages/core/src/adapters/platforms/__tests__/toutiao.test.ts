@@ -55,6 +55,7 @@ function makeRuntime() {
     create: vi.fn(async () => ({ id: 9 })),
     waitForLoad: vi.fn(async () => {}),
     executeScript,
+    remove: vi.fn(async (_tabId: number) => {}),
   }
   const runtime = {
     type: 'extension',
@@ -164,5 +165,36 @@ describe('ToutiaoAdapter', () => {
     expect(port.tabs.create).toHaveBeenCalledWith('https://mp.toutiao.com/profile_v4/graphic/publish', false)
     expect(port.tabs.waitForLoad).toHaveBeenCalledWith(9, 30000)
     expect(port.executeScript.mock.calls[0]![0]).toBe(9)
+  })
+
+  it('恢复的旧标签页无法注入脚本时新建专用标签页重试并复用', async () => {
+    port.executeScript.mockRejectedValueOnce(
+      new Error(
+        'Cannot access contents of the page. Extension manifest must request permission to access the respective host.'
+      )
+    )
+
+    const result = await adapter.publish(article)
+
+    expect(result.success).toBe(true)
+    expect(port.tabs.create).toHaveBeenCalledTimes(1)
+    expect(port.tabs.create).toHaveBeenCalledWith('https://mp.toutiao.com/profile_v4/graphic/publish', false)
+    expect(port.tabs.waitForLoad).toHaveBeenCalledWith(9, 30000)
+    // 第一次在旧 tab(7) 注入失败，之后上传与发布都复用新 tab(9)
+    expect(port.executeScript.mock.calls.map((call) => call[0])).toEqual([7, 9, 9])
+    // 发布结束后关闭专用标签页
+    expect(port.tabs.remove).toHaveBeenCalledTimes(1)
+    expect(port.tabs.remove).toHaveBeenCalledWith(9)
+  })
+
+  it('刚创建的标签页若已失效会再次新建并重试', async () => {
+    port.tabs.query.mockResolvedValue([])
+    port.executeScript.mockRejectedValueOnce(new Error('No tab with id: 9'))
+
+    await adapter.uploadImageByUrl(dataUri)
+
+    expect(port.tabs.create).toHaveBeenCalledTimes(2)
+    expect(port.tabs.waitForLoad).toHaveBeenCalledTimes(2)
+    expect(port.executeScript).toHaveBeenCalledTimes(2)
   })
 })

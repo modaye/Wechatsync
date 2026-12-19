@@ -100,6 +100,10 @@ export interface RuntimeInterface {
       func: (...args: A) => T | Promise<T>,
       args: A
     ): Promise<T>
+    /**
+     * 关闭 tab（仅关闭本扩展创建的临时 tab 时使用）
+     */
+    remove(tabId: number): Promise<void>
   }
 
   /**

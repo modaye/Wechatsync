@@ -19,6 +19,18 @@ const TOUTIAO_UPLOAD_URL =
   'https://mp.toutiao.com/spice/image?upload_source=20020002&aid=1231&device_platform=web'
 
 /**
+ * 判断是否为"已存在标签页无法注入脚本"一类错误。
+ * Chrome 在扩展重载/浏览器重启恢复的旧标签页上会拒绝 scripting.executeScript
+ * （报 manifest 未申请 host 权限），此时需换用新建的标签页。
+ */
+function isTabNotInjectableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /Cannot access contents of (?:the page|url)|manifest must request permission|No tab with id|The tab was closed/i.test(
+    message
+  )
+}
+
+/**
  * 在头条页面 MAIN world 中执行：把 data URI 还原为 Blob 并上传图片。
  * 注意：该函数会被 chrome.scripting.executeScript 序列化后注入页面，
  * 不能引用函数外部的任何变量。
@@ -98,6 +110,12 @@ export class ToutiaoAdapter extends CodeAdapter {
       resourceTypes: ['xmlhttprequest'],
     },
   ]
+
+  /**
+   * 本扩展新建的专用头条页面标签。Chrome 重启/扩展重载后恢复的旧标签
+   * 可能无法注入 MAIN world 脚本，因此遇到这类错误时新建标签并在发布结束后关闭。
+   */
+  private injectableTabId: number | null = null
 
   async checkAuth(): Promise<AuthResult> {
     try {
@@ -208,7 +226,9 @@ export class ToutiaoAdapter extends CodeAdapter {
         postUrl: draftUrl,
         draftOnly: options?.draftOnly ?? true,
       })
-    }).catch((error: Error) => this.createResult(false, { error: error.message }))
+    })
+      .catch((error: Error) => this.createResult(false, { error: error.message }))
+      .finally(() => this.closeInjectableTab())
   }
 
   /**
@@ -237,6 +257,59 @@ export class ToutiaoAdapter extends CodeAdapter {
   }
 
   /**
+   * 在头条页面 MAIN world 中执行函数。
+   * 优先复用已找到的页面；若该标签因 Chrome 重启/扩展重载而无法注入脚本，
+   * 则新建专用标签页重试（后续调用复用该标签）。
+   */
+  private async executeInToutiaoPage<T, A extends unknown[]>(
+    func: (...args: A) => T | Promise<T>,
+    args: A
+  ): Promise<T> {
+    const tabs = this.runtime.tabs
+    if (!tabs) {
+      throw new Error('头条发布需要浏览器 tabs API 支持')
+    }
+
+    if (this.injectableTabId !== null) {
+      try {
+        return await tabs.executeScript(this.injectableTabId, func, args)
+      } catch (error) {
+        if (!isTabNotInjectableError(error)) throw error
+        logger.warn('Dedicated Toutiao tab is unavailable, recreating')
+        this.injectableTabId = null
+      }
+    }
+
+    const existingTabId = await this.ensureToutiaoTab()
+    try {
+      return await tabs.executeScript(existingTabId, func, args)
+    } catch (error) {
+      if (!isTabNotInjectableError(error)) throw error
+      logger.warn(
+        'Existing Toutiao tab is not scriptable, opening a fresh tab:',
+        error instanceof Error ? error.message : error
+      )
+    }
+
+    const freshTab = await tabs.create(TOUTIAO_PUBLISH_URL, false)
+    await tabs.waitForLoad(freshTab.id, 30000)
+    this.injectableTabId = freshTab.id
+    logger.info('Using fresh Toutiao tab:', freshTab.id)
+    return await tabs.executeScript(freshTab.id, func, args)
+  }
+
+  private async closeInjectableTab(): Promise<void> {
+    const tabId = this.injectableTabId
+    this.injectableTabId = null
+    if (tabId === null || !this.runtime.tabs) return
+    try {
+      await this.runtime.tabs.remove(tabId)
+    } catch (error) {
+      logger.debug('Failed to close Toutiao tab:', error)
+    }
+  }
+
+  /**
    * 在头条页面 MAIN world 中执行表单 POST 发布。
    */
   private async publishViaContentScript(
@@ -247,11 +320,7 @@ export class ToutiaoAdapter extends CodeAdapter {
     data?: { pgc_id: string }
     message?: string
   }> {
-    const tabId = await this.ensureToutiaoTab()
-    logger.debug('Using tab:', tabId, 'to execute fetch in MAIN world')
-
-    const result = await this.runtime.tabs!.executeScript(
-      tabId,
+    const result = await this.executeInToutiaoPage(
       async (fetchUrl: string, fetchBody: string) => {
         try {
           const response = await fetch(fetchUrl, {
@@ -292,9 +361,8 @@ export class ToutiaoAdapter extends CodeAdapter {
    */
   async uploadImageByUrl(src: string): Promise<ImageUploadResult> {
     const dataUri = await this.toDataUri(src)
-    const tabId = await this.ensureToutiaoTab()
 
-    const result = await this.runtime.tabs!.executeScript(tabId, uploadImageInToutiaoPage, [
+    const result = await this.executeInToutiaoPage(uploadImageInToutiaoPage, [
       dataUri,
       TOUTIAO_UPLOAD_URL,
     ])
